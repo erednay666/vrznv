@@ -414,7 +414,10 @@ async def callback_how(callback: CallbackQuery) -> None:
             "3. Уточняется наличие и рассчитывается заказ.\n"
             "4. После согласования условий оформляется выкуп.\n"
             "5. Доставка и получение согласуются по параметрам отправления.\n\n"
-            "Ориентировочный срок доставки — около 25 дней."
+            "Ориентировочный срок доставки — около 25 дней.",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="↩️ Назад", callback_data="menu:home")],
+            ]),
         )
 
 
@@ -638,7 +641,12 @@ async def order_comment(message: Message, state: FSMContext, bot: Bot) -> None:
                 ]),
             )
         except Exception:
-            logging.exception("Не удалось отправить уведомление админу по заявке %s", order_id)
+            logging.exception(
+                "Не удалось отправить уведомление админу по заявке %s. "
+                "Проверь, что админ хотя бы раз нажимал /start в боте.", order_id
+            )
+    else:
+        logging.warning("ADMIN_ID не задан: уведомление по заявке №%s не отправлено.", order_id)
 
 
 # Admin commands and callbacks
@@ -809,6 +817,8 @@ async def main() -> None:
         raise RuntimeError("Не задан BOT_TOKEN. Укажи его в .env локально или в переменных окружения на хостинге.")
     if not ADMIN_ID:
         logging.warning("ADMIN_ID не задан. Бот запустится, но уведомления и админ-панель будут недоступны.")
+    else:
+        logging.info("ADMIN_ID=%s: уведомления о новых заявках включены.", ADMIN_ID)
 
     init_db()
     bot = Bot(token=BOT_TOKEN, default=DefaultBotProperties(parse_mode=ParseMode.HTML))
