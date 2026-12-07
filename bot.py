@@ -657,9 +657,8 @@ async def order_comment(message: Message, state: FSMContext, bot: Bot) -> None:
     await state.clear()
 
     await show_screen(message.bot, message.chat.id,
-        f"✅ Заявка №{order_id} отправлена.\n\n"
-        "Я передал данные о товаре. Менеджер проверит информацию и свяжется с тобой в Telegram.\n\n"
-        "Не оплачивай заказ, пока не согласуешь итоговый расчёт и условия выкупа.",
+        "✅ Заявка отправлена.\n\n"
+        "Данные о товаре переданы. Менеджер проверит информацию и свяжется с тобой в Telegram.",
         reply_markup=main_menu()
     )
 
@@ -777,14 +776,17 @@ async def callback_status(callback: CallbackQuery) -> None:
     await callback.answer(f"Статус: {STATUSES[status]}")
     if callback.message and order:
         await show_screen(callback.bot, callback.message.chat.id, admin_order_text(order), reply_markup=admin_status_keyboard(order), disable_link_preview=True)
-    # Notify customer about meaningful progress changes.
-    if callback.bot and order and status in {"bought", "shipping", "received", "declined"}:
-        try:
-            await callback.bot.send_message(
-                order["user_id"],
-                f"По твоей заявке №{order_id} обновился статус: <b>{STATUSES[status]}</b>.\n"
+    # Уведомления клиенту: без номера заявки и без имени менеджера.
+    if callback.bot and order and status in {"in_work", "bought", "shipping", "received", "declined"}:
+        if status == "in_work":
+            notice = "Заявка принята в работу. Менеджер согласует детали и напишет в этом чате."
+        else:
+            notice = (
+                f"Статус заявки обновлён: <b>{STATUSES[status]}</b>.\n"
                 "По вопросам можно написать в чат."
             )
+        try:
+            await callback.bot.send_message(order["user_id"], notice)
         except Exception:
             logging.exception("Не удалось уведомить клиента по заявке %s", order_id)
     # Завершённые заявки диалог больше не поддерживают.
@@ -868,7 +870,7 @@ async def client_dialogue(message: Message, bot: Bot) -> None:
         await show_screen(message.bot, message.chat.id, "Не удалось передать сообщение менеджеру. Попробуй позже.")
         return
     await show_screen(message.bot, message.chat.id,
-        f"Сообщение передано менеджеру по заявке №{order_id}. Ответ придёт в этот чат.",
+        "Сообщение передано менеджеру. Ответ придёт в этот чат.",
         reply_markup=main_menu())
 
 
