@@ -15,7 +15,7 @@ from typing import Any
 from aiogram import Bot, Dispatcher, F, Router
 from aiogram.client.default import DefaultBotProperties
 from aiogram.enums import ParseMode
-from aiogram.filters import Command, CommandStart
+from aiogram.filters import Command, CommandStart, StateFilter
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import BotCommand, CallbackQuery, ErrorEvent, InlineKeyboardButton, InlineKeyboardMarkup, LinkPreviewOptions, Message
@@ -155,6 +155,13 @@ def init_db() -> None:
         columns = [row["name"] for row in connection.execute("PRAGMA table_info(orders)")]
         if "category" not in columns:
             connection.execute("ALTER TABLE orders ADD COLUMN category TEXT")
+        connection.execute(
+            """CREATE TABLE IF NOT EXISTS dialogues (
+                user_id INTEGER PRIMARY KEY,
+                order_id INTEGER NOT NULL,
+                updated_at TEXT NOT NULL
+            )"""
+        )
         connection.commit()
 
 
@@ -216,6 +223,31 @@ def update_status(order_id: int, status: str) -> bool:
         cursor = connection.execute("UPDATE orders SET status = ? WHERE id = ?", (status, order_id))
         connection.commit()
         return cursor.rowcount > 0
+
+
+def set_dialogue(user_id: int, order_id: int) -> None:
+    """Привязывает чат клиента к заявке: ответы клиента пойдут менеджеру."""
+    with db_connect() as connection:
+        connection.execute(
+            """INSERT INTO dialogues (user_id, order_id, updated_at) VALUES (?, ?, ?)
+               ON CONFLICT(user_id) DO UPDATE SET
+                 order_id = excluded.order_id,
+                 updated_at = excluded.updated_at""",
+            (user_id, order_id, datetime.now().astimezone().isoformat(timespec="seconds")),
+        )
+        connection.commit()
+
+
+def get_dialogue(user_id: int) -> int | None:
+    with db_connect() as connection:
+        row = connection.execute("SELECT order_id FROM dialogues WHERE user_id = ?", (user_id,)).fetchone()
+        return int(row["order_id"]) if row else None
+
+
+def close_dialogue(user_id: int) -> None:
+    with db_connect() as connection:
+        connection.execute("DELETE FROM dialogues WHERE user_id = ?", (user_id,))
+        connection.commit()
 
 
 def is_admin(user_id: int | None) -> bool:
@@ -431,10 +463,10 @@ async def callback_contact(callback: CallbackQuery) -> None:
             [InlineKeyboardButton(text="💬 Написать в чат", url=f"https://t.me/{ADMIN_CONTACT}")],
             [InlineKeyboardButton(text="↩️ В меню", callback_data="menu:home")],
         ])
-        await show_screen(callback.bot, callback.message.chat.id, "Для связи можно написать Вадиму напрямую:", reply_markup=keyboard)
+        await show_screen(callback.bot, callback.message.chat.id, "Для связи можно написать менеджеру напрямую:", reply_markup=keyboard)
     else:
         await show_screen(callback.bot, callback.message.chat.id,
-            "Чтобы связаться с Вадимом, оставь заявку через бота. Он получит её и сможет написать тебе в Telegram."
+            "Чтобы связаться с менеджером, оставь заявку через бота. Он получит её и сможет написать тебе в Telegram."
         )
 
 
@@ -488,7 +520,7 @@ async def calculator_weight(message: Message, state: FSMContext) -> None:
         f"<b>Итого: {format_money(breakdown.total_rub)} ₽</b>\n\n"
         "Расчёт ориентировочный. Курс фиксируется на момент выкупа; его актуальность "
         "уточняется перед покупкой. Доставка зависит от города, фактического веса и объёма. "
-        "Окончательную стоимость Вадим подтвердит перед выкупом.",
+        "Окончательную стоимость менеджер подтвердит перед выкупом.",
         reply_markup=InlineKeyboardMarkup(inline_keyboard=[
             [InlineKeyboardButton(text="📦 Оставить заявку на выкуп", callback_data="menu:order")],
             [InlineKeyboardButton(text="↩️ В главное меню", callback_data="menu:home")],
@@ -626,7 +658,7 @@ async def order_comment(message: Message, state: FSMContext, bot: Bot) -> None:
 
     await show_screen(message.bot, message.chat.id,
         f"✅ Заявка №{order_id} отправлена.\n\n"
-        "Я передал данные о товаре. Вадим проверит информацию и свяжется с тобой в Telegram.\n\n"
+        "Я передал данные о товаре. Менеджер проверит информацию и свяжется с тобой в Telegram.\n\n"
         "Не оплачивай заказ, пока не согласуешь итоговый расчёт и условия выкупа.",
         reply_markup=main_menu()
     )
@@ -755,6 +787,9 @@ async def callback_status(callback: CallbackQuery) -> None:
             )
         except Exception:
             logging.exception("Не удалось уведомить клиента по заявке %s", order_id)
+    # Завершённые заявки диалог больше не поддерживают.
+    if order and status in {"received", "declined"}:
+        close_dialogue(int(order["user_id"]))
 
 
 @router.callback_query(F.data.startswith("reply:"))
@@ -789,16 +824,52 @@ async def admin_reply_text(message: Message, state: FSMContext, bot: Bot) -> Non
     if not text:
         await show_screen(message.bot, message.chat.id, "Сообщение не должно быть пустым. Напиши текст или /cancel.")
         return
+    client_id = int(data["reply_user_id"])
+    order_id = int(data["reply_order_id"])
     try:
-        await bot.send_message(
-            int(data["reply_user_id"]),
-            f"Сообщение от Вадима по заявке №{data['reply_order_id']}:\n\n{quote(text)}",
-        )
-        await show_screen(message.bot, message.chat.id, "Сообщение отправлено клиенту.")
+        # Клиент получает только текст менеджера, без приписок.
+        await bot.send_message(client_id, quote(text))
+        set_dialogue(client_id, order_id)
+        await show_screen(message.bot, message.chat.id,
+            "Сообщение отправлено клиенту. Если клиент ответит в чат бота, "
+            "ответ придёт сюда с кнопкой «Ответить клиенту».")
     except Exception:
         logging.exception("Не удалось отправить ответ клиенту")
         await show_screen(message.bot, message.chat.id, "Не удалось отправить сообщение. Возможно, клиент заблокировал бота.")
     await state.clear()
+
+
+# Диалог по заявке: ответы клиента вне шагов заявки/калькулятора уходят менеджеру.
+@router.message(StateFilter(None), F.text, ~F.text.startswith("/"))
+async def client_dialogue(message: Message, bot: Bot) -> None:
+    user = message.from_user
+    text = (message.text or "").strip()
+    if not text:
+        return
+    order_id = get_dialogue(user.id)
+    if order_id is None or not ADMIN_ID:
+        await show_screen(message.bot, message.chat.id,
+            "Активного диалога по заявке сейчас нет. Оставь заявку или выбери действие в меню.",
+            reply_markup=main_menu())
+        return
+    username = f"@{user.username}" if user.username else "без username"
+    try:
+        await bot.send_message(
+            ADMIN_ID,
+            f"💬 Ответ клиента по заявке №{order_id}\n"
+            f"От: {quote(user.full_name)} ({quote(username)}, ID <code>{user.id}</code>)\n\n"
+            f"{quote(text)}",
+            reply_markup=InlineKeyboardMarkup(inline_keyboard=[
+                [InlineKeyboardButton(text="✉️ Ответить клиенту", callback_data=f"reply:{order_id}")]
+            ]),
+        )
+    except Exception:
+        logging.exception("Не удалось переслать ответ клиента админу по заявке %s", order_id)
+        await show_screen(message.bot, message.chat.id, "Не удалось передать сообщение менеджеру. Попробуй позже.")
+        return
+    await show_screen(message.bot, message.chat.id,
+        f"Сообщение передано менеджеру по заявке №{order_id}. Ответ придёт в этот чат.",
+        reply_markup=main_menu())
 
 
 @router.errors()
